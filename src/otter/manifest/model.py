@@ -61,6 +61,9 @@ class TaskManifest(BaseModel, extra='allow'):
 
     name: str
     result: Result = Result.PENDING
+    attempt: int = 1
+    """Which attempt this is (1-indexed). Values > 1 indicate prior failures
+    were retried by the coordinator."""
     started_run_at: datetime | None = None
     finished_run_at: datetime | None = None
     started_validation_at: datetime | None = None

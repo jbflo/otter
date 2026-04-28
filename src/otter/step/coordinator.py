@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import queue
+import time
 from collections import deque
 from multiprocessing import Manager, Process
 from threading import Event
@@ -49,6 +50,7 @@ class Coordinator:
         self._task_queue: Queue[Task] = self._manager.Queue()  # queue of ready tasks
         self._result_queue: Queue[Task] = self._manager.Queue()  # queue of done task
         self._task_subtasks: dict[str, list[str]] = {}  # used to complete tasks that are waiting for subtasks
+        self._pending_retries: list[tuple[Task, float]] = []  # (task, monotonic retry_at)
         self._shutdown_event: Event = self._manager.Event()
         self._workers: list[Process] = []
 
@@ -107,6 +109,8 @@ class Coordinator:
 
     def _is_step_complete(self) -> bool:
         """Determine if the step is complete."""
+        if self._pending_retries:
+            return False
         spec_count_and_task_count_match = len(self.step.tasks) == self._spec_count
         all_tasks_done = all(t.context.state == State.DONE for t in self.step.tasks.values())
         logger.trace(
@@ -152,18 +156,78 @@ class Coordinator:
         """Add any sentinels from the task context to the global scratchpad."""
         self.task_registry.scratchpad.merge(task.context.scratchpad)
 
+    def _should_retry(self, task: Task) -> bool:
+        """Return True if the task has retry budget remaining."""
+        if task.spec.retry is None:
+            return False
+        if task.manifest.attempt >= task.spec.retry.max_attempts:
+            return False
+        # If validate() failed after subtasks were already published, retrying
+        # from run() would attempt to register the same task names again.
+        if task.context.state == State.VALIDATING and task.spec.name in self._task_subtasks:
+            return False
+        return True
+
+    def _schedule_retry(self, task: Task) -> None:
+        """Reset task state and schedule it for re-enqueue after a back-off delay."""
+        retry_cfg = task.spec.retry
+        attempt = task.manifest.attempt
+        delay = retry_cfg.compute_delay(attempt)
+
+        logger.warning(
+            f'task {task.spec.name} failed on attempt {attempt}/{retry_cfg.max_attempts}, '
+            f'retrying in {delay:.1f}s'
+        )
+
+        # Clear any specs the task accumulated during the failed attempt before they
+        # were published; they'll be re-generated when run() succeeds on retry.
+        task.context.specs = []
+
+        # Reset manifest to a clean PENDING state for the next attempt.
+        task.manifest.result = Result.PENDING
+        task.manifest.attempt += 1
+        task.manifest.started_run_at = None
+        task.manifest.finished_run_at = None
+        task.manifest.started_validation_at = None
+        task.manifest.finished_validation_at = None
+        task.manifest.failure_reason = None
+        task.manifest.artifacts = []
+
+        # Reset task state so the worker re-runs from the beginning.
+        task.context.state = State.PENDING_RUN
+
+        self._pending_retries.append((task, time.monotonic() + delay))
+
+    def _process_pending_retries(self) -> None:
+        """Re-enqueue any retried tasks whose back-off delay has elapsed."""
+        now = time.monotonic()
+        still_waiting = []
+        for task, retry_at in self._pending_retries:
+            if now >= retry_at:
+                logger.info(f're-enqueueing task {task.spec.name} for retry (attempt {task.manifest.attempt})')
+                self._enqueue_tasks([task])
+            else:
+                still_waiting.append((task, retry_at))
+        self._pending_retries = still_waiting
+
     def _process_done_tasks(self) -> None:
         """Process done tasks."""
         for task in self._get_task_results():
-            # if the task failed, update step manifest and raise to stop run
+            # if the task failed, check whether to retry or give up
             if task.manifest.result == Result.FAILURE:
+                if self._should_retry(task):
+                    self._schedule_retry(task)
+                    self.step.upsert_task_manifest(task)
+                    self.step.tasks[task.spec.name] = task
+                    continue
+                # no retry budget — abort workers and propagate the failure
+                self._shutdown_event.set()
                 self.step.upsert_task_manifest(task)
                 if task.context.state == State.RUNNING:
                     raise TaskRunError(task.manifest.failure_reason)
                 if task.context.state == State.VALIDATING:
                     raise TaskValidationError(task.manifest.failure_reason)
-                else:
-                    raise StepFailedError(f'task {task.spec.name} failed: {task.manifest.failure_reason}')
+                raise StepFailedError(f'task {task.spec.name} failed: {task.manifest.failure_reason}')
             task.context.state = task.get_next_state()
             # if the task just finished running, add any new specs it generated and enqueue it for validation
             if task.context.state == State.PENDING_VALIDATION:
@@ -261,6 +325,7 @@ class Coordinator:
 
             while not self._is_step_complete():
                 self._process_done_tasks()
+                self._process_pending_retries()
                 self._complete_tasks_waiting_for_subtasks()
                 self._process_ready_specs()
                 await asyncio.sleep(COORDINATOR_POLLING_INTERVAL)

@@ -13,6 +13,7 @@ from pydantic import BaseModel, field_validator
 
 from otter.config.model import Config
 from otter.scratchpad.model import Scratchpad
+from otter.task.retry import RetryConfig
 from otter.task.task_reporter import TaskReporter, report
 
 
@@ -54,6 +55,11 @@ class Spec(BaseModel, extra='allow', arbitrary_types_allowed=True):
     requires: list[str] = []
     """A list of tasks that this one depends on. The task will only run when all
         the prerequisites are completed."""
+    retry: RetryConfig | None = None
+    """Optional retry configuration. When set, the coordinator will re-run the
+        task on failure using exponential back-off, up to
+        ``retry.max_attempts`` total attempts. Omit (or leave ``None``) to
+        preserve the current fail-fast behaviour."""
     scratchpad_ignore_missing: bool = False
     """Whether to ignore missing sentinels from the scratchpad when building the
         task. This is useful for tasks that use their own placeholders and internal

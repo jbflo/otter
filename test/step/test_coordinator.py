@@ -10,7 +10,8 @@ from otter.manifest.model import Result
 from otter.step.coordinator import Coordinator
 from otter.step.model import Step
 from otter.task.model import Spec, State, TaskContext
-from otter.util.errors import StepFailedError, TaskDuplicateError, TaskRunError
+from otter.task.retry import RetryConfig
+from otter.util.errors import StepFailedError, TaskDuplicateError, TaskRunError, TaskValidationError
 from test.mocks import SyncMockTask, fake_config
 
 
@@ -275,6 +276,83 @@ class TestProcessDoneTasks:
         with patch.object(task, 'get_next_state', return_value=State.DONE):
             with pytest.raises(TaskRunError):
                 coordinator._process_done_tasks()
+
+    def test_schedules_retry_on_failure_with_budget(self, coordinator, mock_context):
+        task = SyncMockTask(
+            Spec(name='test_task flaky_task', retry=RetryConfig(max_attempts=2, delay=3, jitter=False)),
+            mock_context,
+        )
+        task.manifest.result = Result.FAILURE
+        task.manifest.failure_reason = 'transient error'
+        task.context.state = State.RUNNING
+        task.context.specs = [Spec(name='test_task leaked_spec')]
+        coordinator.step.tasks[task.spec.name] = task
+        coordinator._result_queue.put(task)
+
+        with patch('otter.step.coordinator.time.monotonic', return_value=10):
+            coordinator._process_done_tasks()
+
+        assert task.manifest.result == Result.PENDING
+        assert task.manifest.attempt == 2
+        assert task.manifest.failure_reason is None
+        assert task.context.state == State.PENDING_RUN
+        assert task.context.specs == []
+        assert coordinator._pending_retries == [(task, 13)]
+        assert not coordinator._shutdown_event.is_set()
+
+    def test_raises_when_retry_budget_exhausted(self, coordinator, mock_context):
+        task = SyncMockTask(
+            Spec(name='test_task exhausted_task', retry=RetryConfig(max_attempts=1)),
+            mock_context,
+        )
+        task.manifest.result = Result.FAILURE
+        task.context.state = State.RUNNING
+        coordinator.step.tasks[task.spec.name] = task
+        coordinator._result_queue.put(task)
+
+        with pytest.raises(TaskRunError):
+            coordinator._process_done_tasks()
+
+        assert coordinator._shutdown_event.is_set()
+
+    def test_does_not_retry_validate_failure_when_subtasks_published(self, coordinator, mock_context):
+        task = SyncMockTask(
+            Spec(name='test_task parent_task', retry=RetryConfig(max_attempts=3)),
+            mock_context,
+        )
+        task.manifest.result = Result.FAILURE
+        task.context.state = State.VALIDATING
+        coordinator.step.tasks[task.spec.name] = task
+        coordinator._task_subtasks[task.spec.name] = ['test_task child_task']
+        coordinator._result_queue.put(task)
+
+        with pytest.raises(TaskValidationError):
+            coordinator._process_done_tasks()
+
+        assert coordinator._pending_retries == []
+        assert coordinator._shutdown_event.is_set()
+
+
+class TestProcessPendingRetries:
+    def test_enqueues_task_when_delay_elapsed(self, coordinator, mock_context):
+        task = SyncMockTask(Spec(name='test_task retry_task'), mock_context)
+        coordinator._pending_retries = [(task, 10)]
+
+        with patch('otter.step.coordinator.time.monotonic', return_value=11):
+            coordinator._process_pending_retries()
+
+        assert coordinator._pending_retries == []
+        assert coordinator._task_queue.qsize() == 1
+
+    def test_keeps_task_when_delay_not_elapsed(self, coordinator, mock_context):
+        task = SyncMockTask(Spec(name='test_task retry_task'), mock_context)
+        coordinator._pending_retries = [(task, 20)]
+
+        with patch('otter.step.coordinator.time.monotonic', return_value=11):
+            coordinator._process_pending_retries()
+
+        assert coordinator._pending_retries == [(task, 20)]
+        assert coordinator._task_queue.qsize() == 0
 
 
 class TestProcessReadySpecs:

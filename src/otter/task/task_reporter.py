@@ -107,7 +107,8 @@ def report(func: Callable[..., Task] | Callable[..., Awaitable[Task]]) -> Callab
 
         # handle exceptions
         except Exception as e:
-            self.context.abort.set()
+            # The coordinator decides whether to retry or abort the step.
+            # Setting abort here would be premature for transient failures.
             if isinstance(e, TaskAbortedError):
                 self.abort()
             else:
